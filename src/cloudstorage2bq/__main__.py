@@ -4,7 +4,7 @@ import os
 import re
 import sys
 import time
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from google.api_core.exceptions import NotFound
 from google.cloud import bigquery, storage
@@ -50,12 +50,15 @@ def load_prefix_to_dataset(
     dataset_name: str,
     overwrite_tables: bool,
     table_name_prefix: str = "",
+    exclude_tables: Optional[List[str]] = None,
 ) -> List[Tuple[str, str]]:
     """
     load all data in google cloud storage at bucket_name/prefix into a bigquery dataset.
 
     dataset_name is the name of the destination dataset
     table_name_prefix is prepended to the table name for each file in the bucket_name
+    exclude_tables is a list of regular expressions; a file whose table name matches
+    any of them is not loaded
 
     a file that can't be loaded doesn't stop the other files from loading; returns a
     list of (file, error message) for every file that failed
@@ -100,6 +103,14 @@ def load_prefix_to_dataset(
             failures.append((file, "table_name must start with a letter"))
             continue
         table_name = f"{table_name_prefix}{table_name}"
+
+        excluded_by = next(
+            (pattern for pattern in exclude_tables or [] if re.search(pattern, table_name)),
+            None,
+        )
+        if excluded_by is not None:
+            logger.info(f"skipping {table_name}: excluded by {excluded_by}")
+            continue
 
         try:
             load_job = client.load_table_from_uri(
@@ -156,7 +167,11 @@ def load_prefix_to_dataset(
 
 
 def load_all_datasets(
-    bucket_name: str, bucket_prefix: str, table_name_prefix: str, overwrite_tables: bool
+    bucket_name: str,
+    bucket_prefix: str,
+    table_name_prefix: str,
+    overwrite_tables: bool,
+    exclude_tables: Optional[List[str]] = None,
 ) -> List[Tuple[str, str]]:
     """Lists all prefixes in a bucket, and calls load_prefix_to_dataset for each one
 
@@ -191,6 +206,7 @@ def load_all_datasets(
                     dataset_name=dataset_name,
                     table_name_prefix=table_name_prefix,
                     overwrite_tables=overwrite_tables,
+                    exclude_tables=exclude_tables,
                 )
             )
         except Exception as e:
@@ -221,6 +237,16 @@ def main():
         default="",
     )
     parser.add_argument(
+        "--exclude-table",
+        help="Don't load files whose table name matches this regular expression "
+        "(searched anywhere in the name, so anchor it with ^ to match a prefix). "
+        "May be given more than once.",
+        action="append",
+        dest="exclude_tables",
+        default=[],
+        metavar="REGEX",
+    )
+    parser.add_argument(
         "--overwrite-tables",
         help="Overwrite tables if they exist",
         action="store_true",
@@ -229,11 +255,19 @@ def main():
 
     args = parser.parse_args()
 
+    # fail fast on a bad pattern rather than part way through the run
+    for pattern in args.exclude_tables:
+        try:
+            re.compile(pattern)
+        except re.error as e:
+            parser.error(f"--exclude-table {pattern!r} is not a valid regex: {e}")
+
     failures = load_all_datasets(
         bucket_name=args.bucket_name,
         bucket_prefix=args.bucket_prefix,
         table_name_prefix=args.table_name_prefix,
         overwrite_tables=args.overwrite_tables,
+        exclude_tables=args.exclude_tables,
     )
 
     # everything loadable has been loaded by now; report what didn't and exit nonzero
