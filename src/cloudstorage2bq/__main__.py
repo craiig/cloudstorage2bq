@@ -4,7 +4,7 @@ import os
 import re
 import sys
 import time
-from typing import List, Optional, Tuple
+from typing import List, NamedTuple, Optional
 
 from google.api_core.exceptions import NotFound
 from google.cloud import bigquery, storage
@@ -13,6 +13,13 @@ logger = logging.getLogger(__name__)
 
 # how long to wait between checks on the running load jobs
 POLL_INTERVAL_SECONDS = 5
+
+
+class LoadFailure(NamedTuple):
+    """A file we couldn't load into bigquery, and why."""
+
+    file: str
+    error: str
 
 
 def setup_logging():
@@ -51,7 +58,7 @@ def load_prefix_to_dataset(
     overwrite_tables: bool,
     table_name_prefix: str = "",
     exclude_tables: Optional[List[str]] = None,
-) -> List[Tuple[str, str]]:
+) -> List[LoadFailure]:
     """
     load all data in google cloud storage at bucket_name/prefix into a bigquery dataset.
 
@@ -61,7 +68,7 @@ def load_prefix_to_dataset(
     any of them is not loaded
 
     a file that can't be loaded doesn't stop the other files from loading; returns a
-    list of (file, error message) for every file that failed
+    LoadFailure for every file that failed
     """
 
     # create a client
@@ -86,7 +93,7 @@ def load_prefix_to_dataset(
     # list all files in the gs_uri
     files = list_files(bucket_name, bucket_prefix)
 
-    failures: List[Tuple[str, str]] = []
+    failures: List[LoadFailure] = []
 
     # create a load job for each file
     jobs = []
@@ -100,7 +107,7 @@ def load_prefix_to_dataset(
         if not table_name or not table_name[0].isalpha():
             # a file we can't name a table after isn't worth failing the whole run over
             logger.error(f"skipping {file}: table_name must start with a letter")
-            failures.append((file, "table_name must start with a letter"))
+            failures.append(LoadFailure(file, "table_name must start with a letter"))
             continue
         table_name = f"{table_name_prefix}{table_name}"
 
@@ -132,7 +139,7 @@ def load_prefix_to_dataset(
             )
         except Exception as e:
             logger.exception(f"Could not start a load job for {file}")
-            failures.append((file, str(e)))
+            failures.append(LoadFailure(file, str(e)))
             continue
 
         jobs.append(load_job)
@@ -153,7 +160,7 @@ def load_prefix_to_dataset(
                     f"Error loading files {load_job.source_uris} into {load_job.destination}"
                 )
                 logger.error(load_job.error_result or e)
-                failures.append((", ".join(load_job.source_uris), str(e)))
+                failures.append(LoadFailure(", ".join(load_job.source_uris), str(e)))
             else:
                 logger.info(
                     f"Completed job {load_job.job_id} to load files {load_job.source_uris} into {load_job.destination}"
@@ -172,11 +179,11 @@ def load_all_datasets(
     table_name_prefix: str,
     overwrite_tables: bool,
     exclude_tables: Optional[List[str]] = None,
-) -> List[Tuple[str, str]]:
+) -> List[LoadFailure]:
     """Lists all prefixes in a bucket, and calls load_prefix_to_dataset for each one
 
     a prefix that can't be loaded doesn't stop the other prefixes from loading; returns
-    a list of (file, error message) for every file that failed
+    a LoadFailure for every file that failed
     """
     # create a client
     client = storage.Client()
@@ -191,7 +198,7 @@ def load_all_datasets(
     for _ in blobs:
         pass
 
-    failures: List[Tuple[str, str]] = []
+    failures: List[LoadFailure] = []
 
     for prefix in blobs.prefixes:
         # remove trailing slashes
@@ -212,7 +219,7 @@ def load_all_datasets(
         except Exception as e:
             # keep going so one broken dataset doesn't hold up the rest
             logger.exception(f"Could not load prefix {prefix} into {dataset_name}")
-            failures.append((f"gs://{bucket_name}/{prefix}", str(e)))
+            failures.append(LoadFailure(f"gs://{bucket_name}/{prefix}", str(e)))
 
     return failures
 
@@ -274,8 +281,8 @@ def main():
     # so the caller knows the snapshot is incomplete
     if failures:
         logger.error(f"{len(failures)} file(s) could not be loaded:")
-        for file, error in failures:
-            logger.error(f"  {file}: {error}")
+        for failure in failures:
+            logger.error(f"  {failure.file}: {failure.error}")
         sys.exit(1)
 
     logger.info("all files loaded")
